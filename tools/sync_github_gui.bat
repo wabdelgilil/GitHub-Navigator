@@ -319,17 +319,50 @@ $BtnGitHub.Add_Click({
     }
 })
 
+function Invoke-RobustPull {
+    $upRes = Run-Git "rev-parse --abbrev-ref --symbolic-full-name @{u}" 5
+    $hasUpstream = ($upRes.ExitCode -eq 0 -and $upRes.Out -and $upRes.Out -notmatch "fatal:")
+    $targetArgs = if ($hasUpstream) { "" } else { "origin $Branch" }
+
+    # 1. Pull with rebase and autostash
+    $res1 = Run-Git "pull --rebase --autostash $targetArgs" 45
+    if ($res1.ExitCode -eq 0) {
+        $msg = if ($res1.Out -match "Already up to date") { "Already up to date." } else { "Pulled updates successfully (rebase)." }
+        return @{ Success = $true; Message = $msg; Detail = $res1.Out }
+    }
+
+    # Clean up any interrupted rebase state safely
+    Run-Git "rebase --abort" 5 | Out-Null
+
+    # 2. Standard merge/fast-forward pull
+    $res2 = Run-Git "pull $targetArgs" 45
+    if ($res2.ExitCode -eq 0) {
+        $msg = if ($res2.Out -match "Already up to date") { "Already up to date." } else { "Pulled updates successfully (merge)." }
+        return @{ Success = $true; Message = $msg; Detail = $res2.Out }
+    }
+
+    # 3. Fallback: plain pull with configured tracking
+    $res3 = Run-Git "pull" 45
+    if ($res3.ExitCode -eq 0) {
+        $msg = if ($res3.Out -match "Already up to date") { "Already up to date." } else { "Pulled updates successfully." }
+        return @{ Success = $true; Message = $msg; Detail = $res3.Out }
+    }
+
+    $errMsg = if ($res1.Err) { $res1.Err } elseif ($res2.Err) { $res2.Err } else { $res3.Err }
+    return @{ Success = $false; Message = $errMsg; Detail = $res1.Out }
+}
+
 $BtnPull.Add_Click({
     Set-ButtonsEnabled $false
     $PrgSync.Value = 30
     Add-Log "Pulling latest updates from origin/$Branch..."
-    $r = Run-Git "pull --rebase --autostash origin $Branch"
-    if ($r.ExitCode -eq 0) {
+    $r = Invoke-RobustPull
+    if ($r.Success) {
         $PrgSync.Value = 100
-        Add-Log "OK: Pull completed. $($r.Out)"
+        Add-Log "OK: $($r.Message)"
     } else {
         $PrgSync.Value = 0
-        Add-Log "ERROR: Pull failed. $($r.Err)"
+        Add-Log "ERROR: Pull failed: $($r.Message)"
     }
     Refresh-Status
     Set-ButtonsEnabled $true
@@ -340,12 +373,15 @@ $BtnPush.Add_Click({
     $PrgSync.Value = 40
     Add-Log "Pushing to origin/$Branch..."
     $r = Run-Git "push origin $Branch"
+    if ($r.ExitCode -ne 0) {
+        $r = Run-Git "push"
+    }
     if ($r.ExitCode -eq 0) {
         $PrgSync.Value = 100
         Add-Log "OK: Push completed."
     } else {
         $PrgSync.Value = 0
-        Add-Log "ERROR: Push failed. $($r.Err)"
+        Add-Log "ERROR: Push failed: $($r.Err)"
     }
     Refresh-Status
     Set-ButtonsEnabled $true
@@ -376,20 +412,30 @@ $BtnSync.Add_Click({
 
     $PrgSync.Value = 60
     Add-Log "Pulling updates from origin/$Branch..."
-    $pl = Run-Git "pull --rebase --autostash origin $Branch"
-    if ($pl.ExitCode -ne 0) {
-        Add-Log "ERROR: Pull/rebase failed: $($pl.Err)"
+    $pl = Invoke-RobustPull
+    if (-not $pl.Success) {
+        Add-Log "ERROR: Pull failed: $($pl.Message)"
         $PrgSync.Value = 0
         Refresh-Status
         Set-ButtonsEnabled $true
         return
     }
+    Add-Log "OK: $($pl.Message)"
 
     $PrgSync.Value = 82
-    $ahead = Run-Git "rev-list --count origin/$Branch..HEAD"
-    if ($ahead.Out -match "^\d+$" -and [int]$ahead.Out -gt 0) {
-        Add-Log "Pushing $($ahead.Out) commit(s) to origin/$Branch..."
+    $ahead = 0
+    $ar = Run-Git "rev-list --count @{u}..HEAD" 10
+    if ($ar.Out -match "^\d+$") { $ahead = [int]$ar.Out }
+    else {
+        $ar2 = Run-Git "rev-list --count origin/$Branch..HEAD" 10
+        if ($ar2.Out -match "^\d+$") { $ahead = [int]$ar2.Out }
+    }
+    if ($ahead -gt 0) {
+        Add-Log "Pushing $ahead commit(s) to origin/$Branch..."
         $ps = Run-Git "push origin $Branch"
+        if ($ps.ExitCode -ne 0) {
+            $ps = Run-Git "push"
+        }
         if ($ps.ExitCode -ne 0) {
             Add-Log "ERROR: Push failed: $($ps.Err)"
             $PrgSync.Value = 0
@@ -397,7 +443,7 @@ $BtnSync.Add_Click({
             Set-ButtonsEnabled $true
             return
         }
-        Add-Log "OK: Pushed $($ahead.Out) commit(s) to GitHub."
+        Add-Log "OK: Pushed $ahead commit(s) to GitHub."
     } else {
         Add-Log "Already up to date with origin/$Branch."
     }

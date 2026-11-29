@@ -175,9 +175,20 @@ function Discover-Repos {
         $st     = (Invoke-GitProc -RepoPath $p -Arguments "status --porcelain" -TimeoutSec 15).Out
         $chCnt  = if ($st) { @($st -split "`r?`n" | Where-Object { $_ -ne "" }).Count } else { 0 }
         $ahead  = 0
+        $behind = 0
         if ($rem -and $br -ne "(detached)") {
-            $ar = (Invoke-GitProc -RepoPath $p -Arguments "rev-list --count origin/$br..HEAD" -TimeoutSec 10).Out
+            $ar = (Invoke-GitProc -RepoPath $p -Arguments "rev-list --count @{u}..HEAD" -TimeoutSec 10).Out
             if ($ar -match "^\d+$") { $ahead = [int]$ar }
+            else {
+                $ar2 = (Invoke-GitProc -RepoPath $p -Arguments "rev-list --count origin/$br..HEAD" -TimeoutSec 10).Out
+                if ($ar2 -match "^\d+$") { $ahead = [int]$ar2 }
+            }
+            $bh = (Invoke-GitProc -RepoPath $p -Arguments "rev-list --count HEAD..@{u}" -TimeoutSec 10).Out
+            if ($bh -match "^\d+$") { $behind = [int]$bh }
+            else {
+                $bh2 = (Invoke-GitProc -RepoPath $p -Arguments "rev-list --count HEAD..origin/$br" -TimeoutSec 10).Out
+                if ($bh2 -match "^\d+$") { $behind = [int]$bh2 }
+            }
         }
         $repos += [PSCustomObject]@{
             Index     = $idx
@@ -187,6 +198,7 @@ function Discover-Repos {
             HasRemote = [bool]$rem
             Changes   = $chCnt
             Ahead     = $ahead
+            Behind    = $behind
         }
         $idx++
     }
@@ -226,8 +238,18 @@ Write-Host "  ${C_DIM}───────────────────�
 foreach ($r in $Repos) {
     $locTxt = if ($r.Changes -gt 0) { "$($r.Changes) changed" } else { "Clean" }
     $locCol = if ($r.Changes -gt 0) { $C_YELLOW } else { $C_GREEN }
-    $remTxt = if (-not $r.HasRemote) { "No remote" } elseif ($r.Ahead -gt 0) { "Ahead $($r.Ahead)" } else { "Synced" }
-    $remCol = if (-not $r.HasRemote) { $C_DIM } elseif ($r.Ahead -gt 0) { $C_CYAN } else { $C_GREEN }
+    $remTxt = if (-not $r.HasRemote) {
+        "No remote"
+    } elseif ($r.Ahead -gt 0 -and $r.Behind -gt 0) {
+        "+$($r.Ahead) / -$($r.Behind)"
+    } elseif ($r.Ahead -gt 0) {
+        "Ahead $($r.Ahead)"
+    } elseif ($r.Behind -gt 0) {
+        "Behind $($r.Behind)"
+    } else {
+        "Synced"
+    }
+    $remCol = if (-not $r.HasRemote) { $C_DIM } elseif ($r.Behind -gt 0) { $C_YELLOW } elseif ($r.Ahead -gt 0) { $C_CYAN } else { $C_GREEN }
     $nShort = if ($r.Name.Length -gt 25) { $r.Name.Substring(0, 22) + "..." } else { $r.Name }
     $bShort = if ($r.Branch.Length -gt 11) { $r.Branch.Substring(0, 11) } else { $r.Branch }
     Write-Host ("  ${C_WHITE}{0,-4}${C_RESET} {1,-26} ${C_DIM}{2,-12}${C_RESET} ${locCol}{3,-12}${C_RESET} ${remCol}{4,-12}${C_RESET}" -f $r.Index, $nShort, $bShort, $locTxt, $remTxt)
@@ -238,18 +260,18 @@ $Action = "SYNC_ALL"
 $Targets = $Repos
 
 if (-not $Auto) {
-    Write-Host "  ${C_CYAN}[1]${C_RESET} Sync ALL projects (Commit + Pull + Push)"
-    Write-Host "  ${C_CYAN}[2]${C_RESET} Sync ONLY changed/ahead projects"
-    Write-Host "  ${C_CYAN}[3]${C_RESET} Pull ALL projects (download latest updates)"
+    Write-Host "  ${C_CYAN}[1]${C_RESET} Sync ALL projects (Commit + Pull + Push) [Recommended]"
+    Write-Host "  ${C_CYAN}[2]${C_RESET} Pull ALL projects (Download latest updates for all repos)"
+    Write-Host "  ${C_CYAN}[3]${C_RESET} Sync ONLY modified / out-of-sync projects"
     Write-Host "  ${C_CYAN}[4]${C_RESET} Pick specific project numbers (e.g. 1,3)"
     Write-Host "  ${C_CYAN}[Q]${C_RESET} Quit"
     Write-Host ""
     $choice = (Read-Host "  Choose option [1/2/3/4/Q]").Trim().ToUpper()
 
     switch ($choice) {
-        "1" { $Action = "SYNC_ALL"; $Targets = $Repos }
-        "2" { $Action = "SYNC_ALL"; $Targets = @($Repos | Where-Object { $_.Changes -gt 0 -or $_.Ahead -gt 0 }) }
-        "3" { $Action = "PULL_ONLY"; $Targets = $Repos }
+        "1" { $Action = "SYNC_ALL";  $Targets = $Repos }
+        "2" { $Action = "PULL_ONLY"; $Targets = $Repos }
+        "3" { $Action = "SYNC_ALL";  $Targets = @($Repos | Where-Object { $_.Changes -gt 0 -or $_.Ahead -gt 0 -or $_.Behind -gt 0 }) }
         "4" {
             $nums = (Read-Host "  Enter project numbers separated by comma (e.g. 1,2)") -split "[,\s]+" | Where-Object { $_ -match "^\d+$" } | ForEach-Object { [int]$_ }
             $Targets = @($Repos | Where-Object { $nums -contains $_.Index })
@@ -274,6 +296,39 @@ if (-not $Auto -and $Action -eq "SYNC_ALL") {
         $uMsg = Read-Host "  Commit message [Enter = '$DefaultMsg']"
         if (-not [string]::IsNullOrWhiteSpace($uMsg)) { $CommitMsg = $uMsg.Trim() }
     }
+}
+
+function Invoke-RobustGitPull([string]$repoPath, [string]$branch, [string]$remoteName = "origin") {
+    $upRes = Invoke-GitProc -RepoPath $repoPath -Arguments "rev-parse --abbrev-ref --symbolic-full-name @{u}" -TimeoutSec 5
+    $hasUpstream = ($upRes.ExitCode -eq 0 -and $upRes.Out -and $upRes.Out -notmatch "fatal:")
+    $targetArgs = if ($hasUpstream) { "" } else { "$remoteName $branch" }
+
+    # 1. Rebase + autostash
+    $res1 = Invoke-GitProc -RepoPath $repoPath -Arguments "pull --rebase --autostash $targetArgs" -TimeoutSec 45 -SpinMsg "Pulling updates (rebase)"
+    if ($res1.ExitCode -eq 0) {
+        $msg = if ($res1.Out -match "Already up to date") { "Already up to date." } else { "Pulled updates (rebase)." }
+        return @{ Success = $true; Message = $msg; Detail = $res1.Out }
+    }
+
+    # Safe abort in case of interrupted rebase
+    Invoke-GitProc -RepoPath $repoPath -Arguments "rebase --abort" -TimeoutSec 5 | Out-Null
+
+    # 2. Merge / fast-forward
+    $res2 = Invoke-GitProc -RepoPath $repoPath -Arguments "pull $targetArgs" -TimeoutSec 45 -SpinMsg "Pulling updates (merge)"
+    if ($res2.ExitCode -eq 0) {
+        $msg = if ($res2.Out -match "Already up to date") { "Already up to date." } else { "Pulled updates (merge)." }
+        return @{ Success = $true; Message = $msg; Detail = $res2.Out }
+    }
+
+    # 3. Plain pull
+    $res3 = Invoke-GitProc -RepoPath $repoPath -Arguments "pull" -TimeoutSec 45 -SpinMsg "Pulling updates"
+    if ($res3.ExitCode -eq 0) {
+        $msg = if ($res3.Out -match "Already up to date") { "Already up to date." } else { "Pulled updates." }
+        return @{ Success = $true; Message = $msg; Detail = $res3.Out }
+    }
+
+    $errMsg = if ($res1.Err) { $res1.Err } elseif ($res2.Err) { $res2.Err } else { $res3.Err }
+    return @{ Success = $false; Message = $errMsg; Detail = $res1.Out }
 }
 
 Write-Host ""
@@ -312,17 +367,26 @@ foreach ($r in $Targets) {
         $okCount++; continue
     }
 
-    $pl = Invoke-GitProc -RepoPath $r.Path -Arguments "pull --rebase --autostash origin $($r.Branch)" -SpinMsg "Pulling origin/$($r.Branch)"
-    if ($pl.ExitCode -ne 0) {
-        Write-Host "    ${C_RED}[X] Pull failed: $($pl.Err)${C_RESET}"
+    $pl = Invoke-RobustGitPull -repoPath $r.Path -branch $r.Branch -remoteName "origin"
+    if (-not $pl.Success) {
+        Write-Host "    ${C_RED}[X] Pull failed: $($pl.Message)${C_RESET}"
         $errCount++; continue
     }
-    Write-Host "    ${C_GREEN}[OK] Pulled origin/$($r.Branch).${C_RESET}"
+    Write-Host "    ${C_GREEN}[OK] $($pl.Message)${C_RESET}"
 
     if ($Action -eq "SYNC_ALL") {
-        $ah = (Invoke-GitProc -RepoPath $r.Path -Arguments "rev-list --count origin/$($r.Branch)..HEAD").Out
-        if ($ah -match "^\d+$" -and [int]$ah -gt 0) {
-            $ps = Invoke-GitProc -RepoPath $r.Path -Arguments "push origin $($r.Branch)" -SpinMsg "Pushing $ah commit(s)"
+        $ah = 0
+        $ar = (Invoke-GitProc -RepoPath $r.Path -Arguments "rev-list --count @{u}..HEAD" -TimeoutSec 10).Out
+        if ($ar -match "^\d+$") { $ah = [int]$ar }
+        else {
+            $ar2 = (Invoke-GitProc -RepoPath $r.Path -Arguments "rev-list --count origin/$($r.Branch)..HEAD" -TimeoutSec 10).Out
+            if ($ar2 -match "^\d+$") { $ah = [int]$ar2 }
+        }
+        if ($ah -gt 0) {
+            $ps = Invoke-GitProc -RepoPath $r.Path -Arguments "push origin $($r.Branch)" -SpinMsg "Pushing $ah commit(s)" -TimeoutSec 45
+            if ($ps.ExitCode -ne 0) {
+                $ps = Invoke-GitProc -RepoPath $r.Path -Arguments "push" -SpinMsg "Pushing $ah commit(s)" -TimeoutSec 45
+            }
             if ($ps.ExitCode -ne 0) {
                 Write-Host "    ${C_RED}[X] Push failed: $($ps.Err)${C_RESET}"
                 $errCount++; continue

@@ -251,7 +251,23 @@ if (-not $RemoteUrl) {
 } else {
     Write-Host "  ${C_CYAN}[2/3] Pulling latest changes from origin/$Branch...${C_RESET}"
     Show-Progress -Percent 55 -Label "Pulling from origin/$Branch..."
-    $res = Invoke-GitWithSpinner -Arguments "pull --rebase --autostash origin $Branch" -Message "Pulling updates (rebase + autostash)"
+    $upRes = (git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>$null)
+    $hasUpstream = ($LASTEXITCODE -eq 0 -and $upRes -and $upRes -notmatch "fatal:")
+    $targetArgs = if ($hasUpstream) { "" } else { "origin $Branch" }
+
+    # 1. Pull with rebase + autostash
+    $res = Invoke-GitWithSpinner -Arguments "pull --rebase --autostash $targetArgs" -Message "Pulling updates (rebase)"
+    if ($res.ExitCode -ne 0) {
+        # Safe cleanup of any interrupted rebase
+        git rebase --abort 2>$null | Out-Null
+        # 2. Standard merge / fast-forward pull
+        $res = Invoke-GitWithSpinner -Arguments "pull $targetArgs" -Message "Pulling updates (merge)"
+    }
+    if ($res.ExitCode -ne 0) {
+        # 3. Fallback: plain pull with configured tracking
+        $res = Invoke-GitWithSpinner -Arguments "pull" -Message "Pulling updates"
+    }
+
     if ($res.ExitCode -ne 0) {
         Write-Host "`n  ${C_RED}[X] Pull failed with conflicts or network error:${C_RESET}"
         Write-Host "      $($res.StdErr)"
@@ -259,7 +275,8 @@ if (-not $RemoteUrl) {
         if (-not $Auto) { Read-Host "  Press Enter to exit" }
         exit 1
     }
-    Write-Host "  ${C_GREEN}[OK] Remote changes pulled successfully.${C_RESET}"
+    $pullMsg = if ($res.StdOut -match "Already up to date") { "Remote is already up to date." } else { "Remote changes pulled successfully." }
+    Write-Host "  ${C_GREEN}[OK] $pullMsg${C_RESET}"
     Show-Progress -Percent 70 -Label "Pull completed"
 }
 
@@ -270,11 +287,20 @@ if (-not $RemoteUrl) {
     Show-Progress -Percent 100 -Label "Complete (Local repo only)"
 } else {
     Write-Host "  ${C_CYAN}[3/3] Checking for outgoing commits...${C_RESET}"
-    $AheadCount = (git rev-list --count origin/$Branch..HEAD 2>$null)
-    if ($AheadCount -match "^\d+$" -and [int]$AheadCount -gt 0) {
+    $AheadCount = 0
+    $ah1 = (git rev-list --count '@{u}..HEAD' 2>$null)
+    if ($ah1 -match "^\d+$") { $AheadCount = [int]$ah1 }
+    else {
+        $ah2 = (git rev-list --count origin/$Branch..HEAD 2>$null)
+        if ($ah2 -match "^\d+$") { $AheadCount = [int]$ah2 }
+    }
+    if ($AheadCount -gt 0) {
         Write-Host "        Detected $AheadCount commit(s) ahead of origin/$Branch."
         Show-Progress -Percent 85 -Label "Pushing $AheadCount commit(s) to origin/$Branch..."
         $res = Invoke-GitWithSpinner -Arguments "push origin $Branch" -Message "Pushing commits to GitHub"
+        if ($res.ExitCode -ne 0) {
+            $res = Invoke-GitWithSpinner -Arguments "push" -Message "Pushing commits to GitHub"
+        }
         if ($res.ExitCode -ne 0) {
             Write-Host "`n  ${C_RED}[X] Push failed:${C_RESET} $($res.StdErr)"
             if (-not $Auto) { Read-Host "  Press Enter to exit" }

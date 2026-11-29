@@ -207,8 +207,8 @@ $script:BaseDir = $chosenDir.TrimEnd('\', '/')
                     <DataGridCheckBoxColumn Header="" Binding="{Binding Selected, UpdateSourceTrigger=PropertyChanged}" Width="40"/>
                     <DataGridTextColumn Header="Project" Binding="{Binding Name}" IsReadOnly="True" Width="200"/>
                     <DataGridTextColumn Header="Branch" Binding="{Binding Branch}" IsReadOnly="True" Width="95"/>
-                    <DataGridTextColumn Header="Local Status" Binding="{Binding LocalStatus}" IsReadOnly="True" Width="115"/>
-                    <DataGridTextColumn Header="Remote Status" Binding="{Binding RemoteStatus}" IsReadOnly="True" Width="125"/>
+                    <DataGridTextColumn Header="Local Status" Binding="{Binding LocalStatus}" IsReadOnly="True" Width="110"/>
+                    <DataGridTextColumn Header="Remote Status" Binding="{Binding RemoteStatus}" IsReadOnly="True" Width="145"/>
                     <DataGridTextColumn Header="Last Commit" Binding="{Binding LastCommit}" IsReadOnly="True" Width="*"/>
                 </DataGrid.Columns>
             </DataGrid>
@@ -371,26 +371,50 @@ function Scan-Repositories {
         $st     = (Run-Git $p "status --porcelain" 15).Out
         $chCnt  = if ($st) { @($st -split "`r?`n" | Where-Object { $_ -ne "" }).Count } else { 0 }
         $ahead  = 0
+        $behind = 0
         if ($rem -and $br -ne "(detached)") {
-            $ar = (Run-Git $p "rev-list --count origin/$br..HEAD" 10).Out
+            $ar = (Run-Git $p "rev-list --count @{u}..HEAD" 10).Out
             if ($ar -match "^\d+$") { $ahead = [int]$ar }
+            else {
+                $ar2 = (Run-Git $p "rev-list --count origin/$br..HEAD" 10).Out
+                if ($ar2 -match "^\d+$") { $ahead = [int]$ar2 }
+            }
+            $bh = (Run-Git $p "rev-list --count HEAD..@{u}" 10).Out
+            if ($bh -match "^\d+$") { $behind = [int]$bh }
+            else {
+                $bh2 = (Run-Git $p "rev-list --count HEAD..origin/$br" 10).Out
+                if ($bh2 -match "^\d+$") { $behind = [int]$bh2 }
+            }
         }
         $lc = (Run-Git $p "log -1 --pretty=format:%cr" 10).Out
         if (-not $lc) { $lc = "-" }
 
-        if ($chCnt -gt 0 -or $ahead -gt 0) { $changedTotal++ }
+        if ($chCnt -gt 0 -or $ahead -gt 0 -or $behind -gt 0) { $changedTotal++ }
+
+        $remStatus = if (-not $rem) {
+            "No Remote"
+        } elseif ($ahead -gt 0 -and $behind -gt 0) {
+            "Ahead $ahead, Behind $behind"
+        } elseif ($ahead -gt 0) {
+            "Ahead $ahead"
+        } elseif ($behind -gt 0) {
+            "Behind $behind"
+        } else {
+            "Synced"
+        }
 
         $item = [PSCustomObject]@{
-            Selected     = ($chCnt -gt 0 -or $ahead -gt 0 -or $paths.Count -le 5)
+            Selected     = [bool]$rem
             Name         = $name
             Path         = $p
             Branch       = $br
             Changes      = $chCnt
             Ahead        = $ahead
+            Behind       = $behind
             RemoteUrl    = $remUrl
             HasRemote    = [bool]$rem
             LocalStatus  = if ($chCnt -gt 0) { "$chCnt Changed" } else { "Clean" }
-            RemoteStatus = if (-not $rem) { "No Remote" } elseif ($ahead -gt 0) { "Ahead $ahead" } else { "Synced" }
+            RemoteStatus = $remStatus
             LastCommit   = $lc
         }
         $script:RepoItems.Add($item)
@@ -399,7 +423,7 @@ function Scan-Repositories {
     $PrgSync.Value = 0
 
     $TxtRepoCount.Text = "$($script:RepoItems.Count) Repo(s)"
-    $TxtChangedCount.Text = "$changedTotal Pending"
+    $TxtChangedCount.Text = "$changedTotal Out-of-Sync"
     if ($changedTotal -gt 0) {
         $BadgeChanged.Background = "#78350F"
         $TxtChangedCount.Foreground = "#FDE68A"
@@ -407,7 +431,7 @@ function Scan-Repositories {
         $BadgeChanged.Background = "#14532D"
         $TxtChangedCount.Foreground = "#86EFAC"
     }
-    Add-Log "Scanned $script:BaseDir -> Found $($script:RepoItems.Count) Git repository(s), $changedTotal with pending changes."
+    Add-Log "Scanned $script:BaseDir -> Found $($script:RepoItems.Count) Git repository(s), $changedTotal pending sync."
     Set-Busy $false
 }
 
@@ -445,7 +469,9 @@ $BtnSelNone.Add_Click({
     $GridRepos.Items.Refresh()
 })
 $BtnSelChanged.Add_Click({
-    foreach ($it in $script:RepoItems) { $it.Selected = ($it.Changes -gt 0 -or $it.Ahead -gt 0) }
+    foreach ($it in $script:RepoItems) {
+        $it.Selected = ($it.Changes -gt 0 -or $it.Ahead -gt 0 -or $it.Behind -gt 0)
+    }
     $GridRepos.Items.Refresh()
 })
 
@@ -459,6 +485,39 @@ $BtnGitHub.Add_Click({
         Add-Log "Select a project with an HTTP GitHub remote first."
     }
 })
+
+function Invoke-RobustPull([string]$repoPath, [string]$branch, [string]$remoteName = "origin") {
+    $upRes = Run-Git $repoPath "rev-parse --abbrev-ref --symbolic-full-name @{u}" 5
+    $hasUpstream = ($upRes.ExitCode -eq 0 -and $upRes.Out -and $upRes.Out -notmatch "fatal:")
+    $targetArgs = if ($hasUpstream) { "" } else { "$remoteName $branch" }
+
+    # 1. Attempt rebase with autostash
+    $res1 = Run-Git $repoPath "pull --rebase --autostash $targetArgs" 45
+    if ($res1.ExitCode -eq 0) {
+        $msg = if ($res1.Out -match "Already up to date") { "Already up to date." } else { "Pulled updates successfully (rebase)." }
+        return @{ Success = $true; Message = $msg; Detail = $res1.Out }
+    }
+
+    # Clean up any interrupted rebase state safely
+    Run-Git $repoPath "rebase --abort" 5 | Out-Null
+
+    # 2. Attempt standard merge/fast-forward pull
+    $res2 = Run-Git $repoPath "pull $targetArgs" 45
+    if ($res2.ExitCode -eq 0) {
+        $msg = if ($res2.Out -match "Already up to date") { "Already up to date." } else { "Pulled updates successfully (merge)." }
+        return @{ Success = $true; Message = $msg; Detail = $res2.Out }
+    }
+
+    # 3. Fallback: plain pull with configured tracking
+    $res3 = Run-Git $repoPath "pull" 45
+    if ($res3.ExitCode -eq 0) {
+        $msg = if ($res3.Out -match "Already up to date") { "Already up to date." } else { "Pulled updates successfully." }
+        return @{ Success = $true; Message = $msg; Detail = $res3.Out }
+    }
+
+    $errMsg = if ($res1.Err) { $res1.Err } elseif ($res2.Err) { $res2.Err } else { $res3.Err }
+    return @{ Success = $false; Message = $errMsg; Detail = $res1.Out }
+}
 
 function Run-BatchAction([string]$mode) {
     $targets = @($script:RepoItems | Where-Object { $_.Selected })
@@ -497,19 +556,32 @@ function Run-BatchAction([string]$mode) {
         }
 
         if ($mode -eq "SYNC" -or $mode -eq "PULL") {
-            $pl = Run-Git $r.Path "pull --rebase --autostash origin $($r.Branch)"
-            if ($pl.ExitCode -ne 0) { Add-Log "  ERROR pull: $($pl.Err)"; $err++; continue }
-            Add-Log "  OK: Pulled origin/$($r.Branch)."
+            $pullRes = Invoke-RobustPull -repoPath $r.Path -branch $r.Branch -remoteName "origin"
+            if (-not $pullRes.Success) {
+                Add-Log "  ERROR pull: $($pullRes.Message)"
+                $err++
+                continue
+            }
+            Add-Log "  OK pull: $($pullRes.Message)"
         }
 
         if ($mode -eq "SYNC" -or $mode -eq "PUSH") {
-            $ah = (Run-Git $r.Path "rev-list --count origin/$($r.Branch)..HEAD").Out
-            if ($ah -match "^\d+$" -and [int]$ah -gt 0) {
-                $ps = Run-Git $r.Path "push origin $($r.Branch)"
+            $ah = 0
+            $ar = (Run-Git $r.Path "rev-list --count @{u}..HEAD" 10).Out
+            if ($ar -match "^\d+$") { $ah = [int]$ar }
+            else {
+                $ar2 = (Run-Git $r.Path "rev-list --count origin/$($r.Branch)..HEAD" 10).Out
+                if ($ar2 -match "^\d+$") { $ah = [int]$ar2 }
+            }
+            if ($ah -gt 0) {
+                $ps = Run-Git $r.Path "push origin $($r.Branch)" 45
+                if ($ps.ExitCode -ne 0) {
+                    $ps = Run-Git $r.Path "push" 45
+                }
                 if ($ps.ExitCode -ne 0) { Add-Log "  ERROR push: $($ps.Err)"; $err++; continue }
                 Add-Log "  OK: Pushed $ah commit(s) to GitHub."
             } else {
-                Add-Log "  OK: Already up to date with origin/$($r.Branch)."
+                Add-Log "  OK: Remote is up to date (0 unpushed commits)."
             }
         }
 
